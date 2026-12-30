@@ -1,0 +1,18 @@
+[package]
+name = "crucible-proxy"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+axum.workspace = true
+bytes.workspace = true
+crucible-oracle = { path = "../crucible-oracle" }
+http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
