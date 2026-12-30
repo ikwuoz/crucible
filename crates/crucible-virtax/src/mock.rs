@@ -68,6 +68,8 @@ impl MockVirtaxBackend {
         std::fs::create_dir_all(root_dir.join("points"))?;
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| VirtaxError::Backend(format!("failed to build http client: {e}")))?;
 
@@ -105,10 +107,23 @@ impl MockVirtaxBackend {
     ) -> Result<Child, VirtaxError> {
         let db_path = data_dir.join("demo.db");
         let mut cmd = Command::new(&spec.binary);
-        cmd.args(&spec.args)
-            .current_dir(data_dir)
-            .envs(&spec.env)
-            .env("DEMO_LISTEN", format!("127.0.0.1:{port}"))
+        // Clear inherited host environment so host secrets (e.g. VIRTAX_API_KEY) never leak
+        // into candidate processes, and strip dynamic-linker / shell-injection env vars.
+        cmd.env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .args(&spec.args)
+            .current_dir(data_dir);
+
+        for (k, v) in &spec.env {
+            if is_safe_guest_env_key(k) {
+                cmd.env(k, v);
+            } else {
+                tracing::warn!(env_key = %k, "blocked unsafe env key in mock VM spawn");
+            }
+        }
+
+        // Insert Crucible-managed env vars LAST so callers cannot override them.
+        cmd.env("DEMO_LISTEN", format!("127.0.0.1:{port}"))
             .env("DEMO_DB_PATH", &db_path)
             .env(
                 "CRUCIBLE_EGRESS_FENCED",
@@ -461,4 +476,30 @@ pub fn env_patch(env: impl IntoIterator<Item = (String, String)>) -> ExecSpec {
         args: None,
         env: map,
     }
+}
+
+pub(crate) fn is_safe_guest_env_key(key: &str) -> bool {
+    if key.is_empty()
+        || key.contains('=')
+        || key.contains('\0')
+        || key.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
+        return false;
+    }
+    !matches!(
+        upper.as_str(),
+        "PATH"
+            | "ENV"
+            | "BASH_ENV"
+            | "IFS"
+            | "SHELLOPTS"
+            | "PS4"
+            | "DEMO_LISTEN"
+            | "DEMO_DB_PATH"
+            | "CRUCIBLE_EGRESS_FENCED"
+    )
 }

@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+const MAX_DIFF_ENTRIES: usize = 64;
+const MAX_DIFF_VALUE_BYTES: usize = 2048;
+const MAX_TRACE_REQUEST_BODY_CHARS: usize = 4096;
+
 #[derive(Debug, Error)]
 pub enum OracleError {
     #[error("invalid ignore path pattern: {0}")]
@@ -188,30 +192,58 @@ fn strip_path(value: &mut Value, segments: &[PathSegment]) {
     }
 }
 
+fn bound_diff_value(val: &Value) -> Value {
+    match serde_json::to_string(val) {
+        Ok(s) if s.len() <= MAX_DIFF_VALUE_BYTES => val.clone(),
+        Ok(s) => {
+            let preview: String = s.chars().take(256).collect();
+            Value::String(format!("<truncated {} bytes: {preview}...>", s.len()))
+        }
+        Err(_) => Value::String("<unserializable value>".to_string()),
+    }
+}
+
+fn truncate_opt_str(body: &Option<String>, max_chars: usize) -> Option<String> {
+    body.as_ref().map(|s| {
+        if s.chars().count() <= max_chars {
+            s.clone()
+        } else {
+            let truncated: String = s.chars().take(max_chars).collect();
+            format!("{truncated}...")
+        }
+    })
+}
+
 fn diff_json_values(
     path: &str,
     incumbent: &Value,
     candidate: &Value,
     diffs: &mut Vec<JsonDiffEntry>,
 ) {
+    if diffs.len() >= MAX_DIFF_ENTRIES {
+        return;
+    }
     match (incumbent, candidate) {
         (Value::Object(inc_map), Value::Object(cand_map)) => {
             let mut keys: Vec<&String> = inc_map.keys().chain(cand_map.keys()).collect();
             keys.sort();
             keys.dedup();
             for key in keys {
+                if diffs.len() >= MAX_DIFF_ENTRIES {
+                    return;
+                }
                 let child_path = format!("{path}.{key}");
                 match (inc_map.get(key), cand_map.get(key)) {
                     (Some(iv), Some(cv)) => diff_json_values(&child_path, iv, cv, diffs),
                     (Some(iv), None) => diffs.push(JsonDiffEntry {
                         path: child_path,
-                        incumbent: Some(iv.clone()),
+                        incumbent: Some(bound_diff_value(iv)),
                         candidate: None,
                     }),
                     (None, Some(cv)) => diffs.push(JsonDiffEntry {
                         path: child_path,
                         incumbent: None,
-                        candidate: Some(cv.clone()),
+                        candidate: Some(bound_diff_value(cv)),
                     }),
                     (None, None) => {}
                 }
@@ -220,18 +252,21 @@ fn diff_json_values(
         (Value::Array(inc_arr), Value::Array(cand_arr)) => {
             let max_len = inc_arr.len().max(cand_arr.len());
             for idx in 0..max_len {
+                if diffs.len() >= MAX_DIFF_ENTRIES {
+                    return;
+                }
                 let child_path = format!("{path}[{idx}]");
                 match (inc_arr.get(idx), cand_arr.get(idx)) {
                     (Some(iv), Some(cv)) => diff_json_values(&child_path, iv, cv, diffs),
                     (Some(iv), None) => diffs.push(JsonDiffEntry {
                         path: child_path,
-                        incumbent: Some(iv.clone()),
+                        incumbent: Some(bound_diff_value(iv)),
                         candidate: None,
                     }),
                     (None, Some(cv)) => diffs.push(JsonDiffEntry {
                         path: child_path,
                         incumbent: None,
-                        candidate: Some(cv.clone()),
+                        candidate: Some(bound_diff_value(cv)),
                     }),
                     (None, None) => {}
                 }
@@ -241,8 +276,8 @@ fn diff_json_values(
             if incumbent != candidate {
                 diffs.push(JsonDiffEntry {
                     path: path.to_string(),
-                    incumbent: Some(incumbent.clone()),
-                    candidate: Some(candidate.clone()),
+                    incumbent: Some(bound_diff_value(incumbent)),
+                    candidate: Some(bound_diff_value(candidate)),
                 });
             }
         }
@@ -273,18 +308,20 @@ impl DiffOracle {
         &self.config
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn compare_pair(
         &self,
         req: &RequestMeta,
         incumbent: &ResponseSample,
         candidate: &ResponseSample,
     ) -> Result<(), FailureTrace> {
+        let bounded_req_body = truncate_opt_str(&req.body, MAX_TRACE_REQUEST_BODY_CHARS);
         if self.config.fail_on_candidate_5xx && candidate.status >= 500 {
             return Err(FailureTrace {
                 req_id: req.req_id.clone(),
                 method: req.method.clone(),
                 path: req.path.clone(),
-                request_body: req.body.clone(),
+                request_body: bounded_req_body,
                 kind: FailureKind::Candidate5xx,
                 reason: format!("candidate returned 5xx status {}", candidate.status),
                 incumbent_status: Some(incumbent.status),
@@ -300,7 +337,7 @@ impl DiffOracle {
                 req_id: req.req_id.clone(),
                 method: req.method.clone(),
                 path: req.path.clone(),
-                request_body: req.body.clone(),
+                request_body: bounded_req_body,
                 kind: FailureKind::StatusMismatch,
                 reason: format!(
                     "status mismatch: incumbent={} candidate={}",
@@ -332,15 +369,21 @@ impl DiffOracle {
                         .map(|d| d.path.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let capped_note = if diffs.len() >= MAX_DIFF_ENTRIES {
+                        "+"
+                    } else {
+                        ""
+                    };
                     return Err(FailureTrace {
                         req_id: req.req_id.clone(),
                         method: req.method.clone(),
                         path: req.path.clone(),
-                        request_body: req.body.clone(),
+                        request_body: bounded_req_body,
                         kind: FailureKind::JsonDiff,
                         reason: format!(
-                            "json structural diff ({} difference(s), e.g. {})",
+                            "json structural diff ({}{} difference(s), e.g. {})",
                             diffs.len(),
+                            capped_note,
                             preview
                         ),
                         incumbent_status: Some(incumbent.status),
@@ -360,7 +403,7 @@ impl DiffOracle {
                         req_id: req.req_id.clone(),
                         method: req.method.clone(),
                         path: req.path.clone(),
-                        request_body: req.body.clone(),
+                        request_body: bounded_req_body,
                         kind: FailureKind::BodyMismatch,
                         reason: format!(
                             "raw body mismatch: incumbent={inc_preview:?} candidate={cand_preview:?}"
@@ -387,7 +430,7 @@ impl DiffOracle {
             req_id: req.req_id.clone(),
             method: req.method.clone(),
             path: req.path.clone(),
-            request_body: req.body.clone(),
+            request_body: truncate_opt_str(&req.body, MAX_TRACE_REQUEST_BODY_CHARS),
             kind: FailureKind::CandidateTransportError,
             reason: err.into(),
             incumbent_status: Some(incumbent.status),
@@ -398,6 +441,7 @@ impl DiffOracle {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn verify_invariant(
         &self,
         path: &str,
@@ -499,6 +543,7 @@ impl OracleSession {
         self.failed
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn evaluate_latency_gate(&self) -> Result<(), FailureTrace> {
         if self.incumbent_latencies_ms.len() < self.config.min_samples_for_p95 {
             return Ok(());

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,8 @@ use crate::{
 
 const NET_NAME: &str = "main";
 const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_UPLOAD_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RETAINED_POINTS: usize = 8;
 const SERVICE_LAUNCH_SCRIPT: &str = r#"
 set -eu
 mkdir -p /run/crucible /var/log /data
@@ -123,6 +125,7 @@ struct ManagedMachine {
     endpoint: String,
     net_ip: Option<String>,
     network_id: NetworkId,
+    owned_network: Option<NetworkId>,
     public_port_id: Option<PortId>,
     tunnel_shutdown: Option<oneshot::Sender<()>>,
     spec: MachineSpec,
@@ -138,12 +141,11 @@ struct ManagedPoint {
 
 struct RealState {
     session_id: String,
-    prod_network: Option<NetworkId>,
-    shadow_network: Option<NetworkId>,
     base_disk: Option<DiskId>,
     owns_base_disk: bool,
     machines: HashMap<String, ManagedMachine>,
     points: HashMap<PointId, ManagedPoint>,
+    point_order: VecDeque<PointId>,
 }
 
 /// Real Virtax control-plane backend using the official `virtax` Rust SDK:
@@ -155,6 +157,7 @@ pub struct RealVirtaxBackend {
     client: Client,
     config: RealVirtaxConfig,
     http: reqwest::Client,
+    init_lock: Mutex<()>,
     state: Mutex<RealState>,
 }
 
@@ -170,6 +173,7 @@ impl RealVirtaxBackend {
     pub fn new(client: Client, config: RealVirtaxConfig) -> Result<Self, VirtaxError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| VirtaxError::Backend(format!("failed to build http client: {e}")))?;
@@ -179,14 +183,14 @@ impl RealVirtaxBackend {
             client,
             config,
             http,
+            init_lock: Mutex::new(()),
             state: Mutex::new(RealState {
                 session_id,
-                prod_network: None,
-                shadow_network: None,
                 base_disk: None,
                 owns_base_disk: false,
                 machines: HashMap::new(),
                 points: HashMap::new(),
+                point_order: VecDeque::new(),
             }),
         })
     }
@@ -253,8 +257,9 @@ impl RealVirtaxBackend {
         }
     }
 
-    /// Destroys all remaining machines, points, networks, and owned base disks created by this
-    /// backend instance.
+    /// Destroys all remaining machines, points, ports, networks, and owned base disks created by
+    /// this backend instance — including a label-based sweep (`crucible.session`) to reap any
+    /// resources orphaned by cancelled/interrupted async futures.
     pub async fn cleanup(&self) -> Result<(), VirtaxError> {
         let machine_ids: Vec<String> = {
             let state = self.state.lock().await;
@@ -266,11 +271,11 @@ impl RealVirtaxBackend {
             }
         }
 
-        let (points, prod_net, shadow_net, base_disk_to_remove) = {
+        let (session_id, points, base_disk_to_remove) = {
             let mut state = self.state.lock().await;
+            state.point_order.clear();
+            let sid = state.session_id.clone();
             let pts: Vec<VirtaxPointId> = state.points.drain().map(|(_, p)| p.id).collect();
-            let prod = state.prod_network.take();
-            let shadow = state.shadow_network.take();
             let base = if state.owns_base_disk {
                 state.owns_base_disk = false;
                 state.base_disk.take()
@@ -278,91 +283,126 @@ impl RealVirtaxBackend {
                 state.base_disk = None;
                 None
             };
-            (pts, prod, shadow, base)
+            (sid, pts, base)
         };
 
-        for pt in points {
-            if let Err(err) = self.client.point(&pt).remove().await {
-                tracing::warn!(point_id = %pt, %err, "failed to remove point during cleanup");
-            }
-        }
-        for net in [prod_net, shadow_net].into_iter().flatten() {
-            if let Err(err) = self.client.network(&net).remove().await {
-                tracing::warn!(network_id = %net, %err, "failed to remove network during cleanup");
-            }
-        }
-        if let Some(base_disk) = base_disk_to_remove
-            && let Err(err) = self.client.disk(&base_disk).remove().await
+        // Sweep any untracked machines belonging to this session (e.g., created in a future that
+        // was dropped on SIGINT/SIGTERM before inserting into `state.machines`).
+        if let Ok(session_machines) = self
+            .client
+            .machines()
+            .list()
+            .label("crucible.session", &session_id)
+            .await
         {
-            tracing::warn!(disk_id = %base_disk, %err, "failed to remove base disk during cleanup");
+            for m in session_machines {
+                let _ = self.client.machine(&m.id).stop().force().wait().await;
+                if let Err(err) = self
+                    .client
+                    .machine(&m.id)
+                    .remove()
+                    .disks(RemoveDisks::All)
+                    .await
+                {
+                    tracing::warn!(vm_id = %m.id, %err, "session sweep failed to remove machine");
+                }
+            }
+        }
+
+        if let Ok(session_ports) = self
+            .client
+            .ports()
+            .list()
+            .label("crucible.session", &session_id)
+            .await
+        {
+            for p in session_ports {
+                let _ = self.client.port(&p.id).release().await;
+            }
+        }
+
+        for pt in points {
+            let _ = self.client.point(&pt).remove().await;
+        }
+        if let Ok(session_points) = self
+            .client
+            .points()
+            .list()
+            .label("crucible.session", &session_id)
+            .await
+        {
+            for pt in session_points {
+                let _ = self.client.point(&pt.id).remove().await;
+            }
+        }
+
+        if let Some(base_disk) = base_disk_to_remove {
+            let _ = self.client.disk(&base_disk).remove().await;
+        }
+        // Reap any orphaned session disks (excluding shared reusable base disks).
+        if let Ok(session_disks) = self
+            .client
+            .disks()
+            .list()
+            .label("crucible.session", &session_id)
+            .unused()
+            .await
+        {
+            for d in session_disks {
+                if self.config.reuse_base_disk && d.labels.contains_key("crucible.base_image") {
+                    continue;
+                }
+                let _ = self.client.disk(&d.id).remove().await;
+            }
+        }
+
+        if let Ok(session_nets) = self
+            .client
+            .networks()
+            .list()
+            .label("crucible.session", &session_id)
+            .await
+        {
+            for n in session_nets {
+                if let Err(err) = self.client.network(&n.id).remove().await {
+                    tracing::warn!(network_id = %n.id, %err, "session sweep failed to remove network");
+                }
+            }
         }
 
         Ok(())
     }
 
-    async fn ensure_networks(&self) -> Result<(NetworkId, NetworkId, String), VirtaxError> {
-        let (existing_prod, existing_shadow, session_id) = {
-            let state = self.state.lock().await;
-            (
-                state.prod_network.clone(),
-                state.shadow_network.clone(),
-                state.session_id.clone(),
-            )
-        };
-
-        let prod = match existing_prod {
-            Some(id) => id,
-            None => {
-                let net = self
-                    .client
-                    .networks()
-                    .create()
-                    .name(format!("{}-prod-{}", self.config.name_prefix, session_id))
-                    .label("crucible.session", &session_id)
-                    .label("crucible.role", "prod")
-                    .await
-                    .map_err(|e| {
-                        VirtaxError::Backend(format!("failed to create prod network: {e}"))
-                    })?;
-                tracing::info!(network_id = %net.id, "created Virtax prod network");
-                net.id
-            }
-        };
-
-        let shadow = match existing_shadow {
-            Some(id) => id,
-            None => {
-                let net = self
-                    .client
-                    .networks()
-                    .create()
-                    .name(format!("{}-shadow-{}", self.config.name_prefix, session_id))
-                    .label("crucible.session", &session_id)
-                    .label("crucible.role", "shadow")
-                    .await
-                    .map_err(|e| {
-                        VirtaxError::Backend(format!("failed to create shadow network: {e}"))
-                    })?;
-                tracing::info!(network_id = %net.id, "created Virtax shadow egress-fenced network");
-                net.id
-            }
-        };
-
-        let mut state = self.state.lock().await;
-        if state.prod_network.is_none() {
-            state.prod_network = Some(prod.clone());
-        }
-        if state.shadow_network.is_none() {
-            state.shadow_network = Some(shadow.clone());
-        }
-        Ok((
-            state.prod_network.clone().unwrap(),
-            state.shadow_network.clone().unwrap(),
-            session_id,
-        ))
+    /// Allocates a dedicated per-VM Virtax eBPF network labeled with this session ID so every
+    /// incumbent and shadow candidate is strictly L3-isolated from all other VMs across arbitrary
+    /// promotion cycles (even after a previously fenced shadow candidate is promoted to incumbent).
+    async fn create_isolated_network(
+        &self,
+        role: &str,
+        vm_name: &str,
+    ) -> Result<(NetworkId, String), VirtaxError> {
+        let session_id = self.state.lock().await.session_id.clone();
+        let suffix = &Uuid::new_v4().to_string()[..6];
+        let net = self
+            .client
+            .networks()
+            .create()
+            .name(format!(
+                "{}-{role}-{vm_name}-{suffix}",
+                self.config.name_prefix
+            ))
+            .label("crucible.session", &session_id)
+            .label("crucible.role", role)
+            .await
+            .map_err(|e| {
+                VirtaxError::Backend(format!("failed to create isolated {role} network: {e}"))
+            })?;
+        tracing::info!(network_id = %net.id, role, vm_name, "created isolated per-VM Virtax eBPF network");
+        Ok((net.id, session_id))
     }
 
     async fn ensure_base_disk(&self) -> Result<DiskId, VirtaxError> {
+        let _init_guard = self.init_lock.lock().await;
         let (cached, session_id) = {
             let state = self.state.lock().await;
             (state.base_disk.clone(), state.session_id.clone())
@@ -440,6 +480,21 @@ impl RealVirtaxBackend {
         local_path: &Path,
         guest_path: &str,
     ) -> Result<(), VirtaxError> {
+        let meta = tokio::fs::metadata(local_path).await?;
+        if !meta.is_file() {
+            return Err(VirtaxError::Backend(format!(
+                "refusing to upload non-regular file {}",
+                local_path.display()
+            )));
+        }
+        if meta.len() > MAX_UPLOAD_BINARY_BYTES {
+            return Err(VirtaxError::Backend(format!(
+                "binary {} exceeds maximum upload size ({} > {} bytes)",
+                local_path.display(),
+                meta.len(),
+                MAX_UPLOAD_BINARY_BYTES
+            )));
+        }
         let bytes = tokio::fs::read(local_path).await?;
         let total_len = bytes.len() as u64;
         let fs = self.client.machine(machine_id).fs();
@@ -546,6 +601,14 @@ impl RealVirtaxBackend {
         cmd.extend(spec.args.iter().cloned());
 
         let mut env_map = BTreeMap::new();
+        for (k, v) in &spec.env {
+            if crate::mock::is_safe_guest_env_key(k) {
+                env_map.insert(k.clone(), v.clone());
+            } else {
+                tracing::warn!(vm_id = %machine_id, env_key = %k, "blocked unsafe env key in Virtax exec");
+            }
+        }
+        // Insert Crucible-managed env vars LAST so caller-supplied env cannot override them.
         env_map.insert(
             "DEMO_LISTEN".to_string(),
             format!("0.0.0.0:{}", self.config.service_port),
@@ -558,9 +621,6 @@ impl RealVirtaxBackend {
                 EgressPolicy::AllowAll => "0".to_string(),
             },
         );
-        for (k, v) in &spec.env {
-            env_map.insert(k.clone(), v.clone());
-        }
 
         let mut exec = Exec::new(cmd).timeout(Duration::from_secs(15));
         for (k, v) in env_map {
@@ -774,6 +834,14 @@ impl RealVirtaxBackend {
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn proxy_tcp_to_virtax_tunnel(
     client: Client,
     machine_id: MachineId,
@@ -784,7 +852,9 @@ async fn proxy_tcp_to_virtax_tunnel(
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
 
-    let reader_task = tokio::spawn(async move {
+    // Ensure `reader_task` (which owns `tcp_read`) is ALWAYS aborted on every exit path,
+    // including early tunnel open errors, so TCP clients fail fast instead of hanging until timeout.
+    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             match tcp_read.read(&mut buf).await {
@@ -796,9 +866,9 @@ async fn proxy_tcp_to_virtax_tunnel(
                 }
             }
         }
-    });
+    }));
 
-    let mut back = client
+    let mut back = match client
         .machine(&machine_id)
         .tunnel(
             TunnelTo::Port {
@@ -808,7 +878,13 @@ async fn proxy_tcp_to_virtax_tunnel(
             ReceiverStream::new(rx),
         )
         .await
-        .map_err(|e| VirtaxError::Backend(format!("virtax tunnel failed: {e}")))?;
+    {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = tcp_write.shutdown().await;
+            return Err(VirtaxError::Backend(format!("virtax tunnel failed: {err}")));
+        }
+    };
 
     while let Some(chunk) = back.next().await {
         match chunk {
@@ -822,7 +898,6 @@ async fn proxy_tcp_to_virtax_tunnel(
     }
 
     let _ = tcp_write.shutdown().await;
-    reader_task.abort();
     Ok(())
 }
 
@@ -846,10 +921,16 @@ fn to_virtax_egress(policy: EgressPolicy) -> Egress {
 impl VirtaxBackend for RealVirtaxBackend {
     async fn create_machine(&self, spec: MachineSpec) -> Result<MachineHandle, VirtaxError> {
         let start = Instant::now();
-        let (prod_net, _shadow_net, session_id) = self.ensure_networks().await?;
-        let base_disk = self.ensure_base_disk().await?;
+        let (vm_net, session_id) = self.create_isolated_network("prod", &spec.name).await?;
+        let base_disk = match self.ensure_base_disk().await {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = self.client.network(&vm_net).remove().await;
+                return Err(err);
+            }
+        };
 
-        let boot_disk = self
+        let boot_disk = match self
             .client
             .disk(&base_disk)
             .copy()
@@ -857,10 +938,19 @@ impl VirtaxBackend for RealVirtaxBackend {
             .label("crucible.session", &session_id)
             .wait()
             .await
-            .map_err(|e| VirtaxError::Backend(format!("failed to copy base boot disk: {e}")))?;
+        {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = self.client.network(&vm_net).remove().await;
+                return Err(VirtaxError::Backend(format!(
+                    "failed to copy base boot disk: {e}"
+                )));
+            }
+        };
 
         if boot_disk.state != DiskState::Ready {
             let _ = self.client.disk(&boot_disk.id).remove().await;
+            let _ = self.client.network(&vm_net).remove().await;
             return Err(VirtaxError::Backend(format!(
                 "copied boot disk {} not ready: {:?}",
                 boot_disk.id, boot_disk.state
@@ -878,7 +968,7 @@ impl VirtaxBackend for RealVirtaxBackend {
             .command(["/bin/sh", "-c"])
             .args(["mkdir -p /opt/crucible /data /run/crucible && exec sleep infinity"])
             .when_it_ends(WhenItEnds::RestartOnFailure)
-            .net(Net::new(NET_NAME, &prod_net).egress(Egress::Everything))
+            .net(Net::new(NET_NAME, &vm_net).egress(Egress::Everything))
             .wait()
             .await
             .map_err(|e| VirtaxError::Backend(format!("failed to create Virtax machine: {e}")));
@@ -894,12 +984,14 @@ impl VirtaxBackend for RealVirtaxBackend {
                     .remove()
                     .disks(RemoveDisks::All)
                     .await;
+                let _ = self.client.network(&vm_net).remove().await;
                 return Err(VirtaxError::Backend(format!(
                     "machine did not arrive in Running phase: {other:?}"
                 )));
             }
             Err(err) => {
                 let _ = self.client.disk(&boot_disk.id).remove().await;
+                let _ = self.client.network(&vm_net).remove().await;
                 return Err(err);
             }
         };
@@ -925,6 +1017,7 @@ impl VirtaxBackend for RealVirtaxBackend {
                     .remove()
                     .disks(RemoveDisks::All)
                     .await;
+                let _ = self.client.network(&vm_net).remove().await;
                 return Err(err);
             }
         };
@@ -940,7 +1033,8 @@ impl VirtaxBackend for RealVirtaxBackend {
                     name: name.clone(),
                     endpoint: endpoint.clone(),
                     net_ip: net_ip.clone(),
-                    network_id: prod_net,
+                    network_id: vm_net.clone(),
+                    owned_network: Some(vm_net),
                     public_port_id,
                     tunnel_shutdown,
                     spec,
@@ -975,20 +1069,27 @@ impl VirtaxBackend for RealVirtaxBackend {
             (machine.spec.clone(), state.session_id.clone())
         };
 
-        let point = self
-            .client
-            .machine(machine_id)
-            .capture()
-            .name(label)
-            .label("crucible.session", &session_id)
-            .label("crucible.source_vm", machine_id)
-            .wait()
-            .await
-            .map_err(|e| {
-                VirtaxError::Backend(format!(
-                    "failed to capture Virtax point of {machine_id}: {e}"
-                ))
-            })?;
+        let point = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.client
+                .machine(machine_id)
+                .capture()
+                .name(label)
+                .label("crucible.session", &session_id)
+                .label("crucible.source_vm", machine_id)
+                .wait(),
+        )
+        .await
+        .map_err(|_| {
+            VirtaxError::Backend(format!(
+                "timed out after 15s capturing Virtax point of {machine_id}"
+            ))
+        })?
+        .map_err(|e| {
+            VirtaxError::Backend(format!(
+                "failed to capture Virtax point of {machine_id}: {e}"
+            ))
+        })?;
 
         match point.state {
             PointState::Ready => {}
@@ -1000,6 +1101,7 @@ impl VirtaxBackend for RealVirtaxBackend {
                 )));
             }
             PointState::Keeping => {
+                let _ = self.client.point(&point.id).remove().await;
                 return Err(VirtaxError::Backend(format!(
                     "Virtax point {} still keeping after wait",
                     point.id
@@ -1008,7 +1110,7 @@ impl VirtaxBackend for RealVirtaxBackend {
         }
 
         let point_id = PointId(point.id.to_string());
-        {
+        let evicted: Option<VirtaxPointId> = {
             let mut state = self.state.lock().await;
             state.points.insert(
                 point_id.clone(),
@@ -1018,6 +1120,21 @@ impl VirtaxBackend for RealVirtaxBackend {
                     spec,
                 },
             );
+            state.point_order.push_back(point_id.clone());
+            if state.point_order.len() > MAX_RETAINED_POINTS {
+                state
+                    .point_order
+                    .pop_front()
+                    .and_then(|old_id| state.points.remove(&old_id))
+                    .map(|p| p.id)
+            } else {
+                None
+            }
+        };
+        if let Some(old_pt) = evicted
+            && let Err(err) = self.client.point(&old_pt).remove().await
+        {
+            tracing::debug!(point_id = %old_pt, %err, "failed to prune old retained point");
         }
 
         tracing::info!(
@@ -1037,7 +1154,6 @@ impl VirtaxBackend for RealVirtaxBackend {
         egress_fenced: bool,
     ) -> Result<MachineHandle, VirtaxError> {
         let start = Instant::now();
-        let (prod_net, shadow_net, session_id) = self.ensure_networks().await?;
 
         let mut spec = {
             let state = self.state.lock().await;
@@ -1049,23 +1165,70 @@ impl VirtaxBackend for RealVirtaxBackend {
         };
         spec.name = name.to_string();
 
-        // CoW-clone the point's frozen boot disk (zero upfront copy).
-        let copy_disk = self
+        // Allocate a dedicated per-VM Virtax network so every shadow fork is strictly isolated
+        // from the live incumbent (even across multiple promotion cycles where a former candidate
+        // has become the new incumbent).
+        let role = if egress_fenced { "shadow" } else { "candidate" };
+        let (target_net, session_id) = self.create_isolated_network(role, name).await?;
+
+        // CoW-clone the point's frozen boot disk with session labels so cleanup() can reap it
+        // even if this async task is cancelled before `create_from_point` attaches it.
+        let ready_point = match self.client.point(point.0.as_str()).ready().await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = self.client.network(&target_net).remove().await;
+                return Err(VirtaxError::Backend(format!(
+                    "failed waiting for point {}: {e}",
+                    point.0
+                )));
+            }
+        };
+        if let PointState::Failed { why } = ready_point.state {
+            let _ = self.client.network(&target_net).remove().await;
+            return Err(VirtaxError::Backend(format!(
+                "point {} failed: {why}",
+                point.0
+            )));
+        }
+        let Some(source_boot) = ready_point.disk("boot") else {
+            let _ = self.client.network(&target_net).remove().await;
+            return Err(VirtaxError::Backend(format!(
+                "point {} has no 'boot' disk",
+                point.0
+            )));
+        };
+        let copy_disk = match self
             .client
-            .point(point.0.as_str())
-            .boot_disk()
+            .disk(source_boot)
+            .copy()
+            .name(format!("{}-{name}-boot", self.config.name_prefix))
+            .label("crucible.session", &session_id)
+            .label("crucible.point", &point.0)
+            .wait()
             .await
-            .map_err(|e| {
-                VirtaxError::Backend(format!(
+        {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = self.client.network(&target_net).remove().await;
+                return Err(VirtaxError::Backend(format!(
                     "failed to CoW-clone boot disk for point {}: {e}",
                     point.0
-                ))
-            })?;
+                )));
+            }
+        };
+        if copy_disk.state != DiskState::Ready {
+            let _ = self.client.disk(&copy_disk.id).remove().await;
+            let _ = self.client.network(&target_net).remove().await;
+            return Err(VirtaxError::Backend(format!(
+                "copied boot disk {} for point {} not ready: {:?}",
+                copy_disk.id, point.0, copy_disk.state
+            )));
+        }
 
-        let (target_net, egress_policy) = if egress_fenced {
-            (shadow_net, EgressPolicy::DenyAll)
+        let egress_policy = if egress_fenced {
+            EgressPolicy::DenyAll
         } else {
-            (prod_net, EgressPolicy::AllowAll)
+            EgressPolicy::AllowAll
         };
         let virtax_egress = to_virtax_egress(egress_policy);
 
@@ -1105,12 +1268,14 @@ impl VirtaxBackend for RealVirtaxBackend {
                     .remove()
                     .disks(RemoveDisks::All)
                     .await;
+                let _ = self.client.network(&target_net).remove().await;
                 return Err(VirtaxError::Backend(format!(
                     "forked machine did not arrive in Running phase: {other:?}"
                 )));
             }
             Err(err) => {
                 let _ = self.client.disk(&copy_disk.id).remove().await;
+                let _ = self.client.network(&target_net).remove().await;
                 return Err(err);
             }
         };
@@ -1128,6 +1293,7 @@ impl VirtaxBackend for RealVirtaxBackend {
                     .remove()
                     .disks(RemoveDisks::All)
                     .await;
+                let _ = self.client.network(&target_net).remove().await;
                 return Err(err);
             }
         };
@@ -1142,7 +1308,8 @@ impl VirtaxBackend for RealVirtaxBackend {
                     name: name.to_string(),
                     endpoint: endpoint.clone(),
                     net_ip: net_ip.clone(),
-                    network_id: target_net,
+                    network_id: target_net.clone(),
+                    owned_network: Some(target_net),
                     public_port_id,
                     tunnel_shutdown,
                     spec,
@@ -1182,15 +1349,23 @@ impl VirtaxBackend for RealVirtaxBackend {
                 .ok_or_else(|| VirtaxError::NotFound(machine_id.to_string()))?
         };
 
-        self.client
-            .machine(&vm_id)
-            .egress(NET_NAME, to_virtax_egress(policy))
-            .await
-            .map_err(|e| {
-                VirtaxError::Backend(format!(
-                    "failed to update eBPF egress policy on {machine_id}: {e}"
-                ))
-            })?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.client
+                .machine(&vm_id)
+                .egress(NET_NAME, to_virtax_egress(policy)),
+        )
+        .await
+        .map_err(|_| {
+            VirtaxError::Backend(format!(
+                "timed out after 5s updating eBPF egress policy on {machine_id}"
+            ))
+        })?
+        .map_err(|e| {
+            VirtaxError::Backend(format!(
+                "failed to update eBPF egress policy on {machine_id}: {e}"
+            ))
+        })?;
 
         {
             let mut state = self.state.lock().await;
@@ -1289,7 +1464,7 @@ impl VirtaxBackend for RealVirtaxBackend {
     }
 
     async fn destroy_vm(&self, machine_id: &str) -> Result<(), VirtaxError> {
-        let managed = {
+        let mut managed = {
             let mut state = self.state.lock().await;
             state
                 .machines
@@ -1297,10 +1472,10 @@ impl VirtaxBackend for RealVirtaxBackend {
                 .ok_or_else(|| VirtaxError::NotFound(machine_id.to_string()))?
         };
 
-        if let Some(shutdown) = managed.tunnel_shutdown {
+        if let Some(shutdown) = managed.tunnel_shutdown.take() {
             let _ = shutdown.send(());
         }
-        if let Some(port_id) = managed.public_port_id
+        if let Some(port_id) = managed.public_port_id.take()
             && let Err(err) = self.client.port(&port_id).release().await
         {
             tracing::warn!(vm_id = %managed.id, port_id = %port_id, %err, "failed to release public port");
@@ -1317,19 +1492,28 @@ impl VirtaxBackend for RealVirtaxBackend {
             tracing::debug!(vm_id = %managed.id, %err, "stop returned error before removal");
         }
 
-        self.client
+        if let Err(err) = self
+            .client
             .machine(&managed.id)
             .remove()
             .disks(RemoveDisks::All)
             .await
-            .map_err(|e| {
-                VirtaxError::Backend(format!(
-                    "failed to remove Virtax machine {} and its disks: {e}",
-                    managed.id
-                ))
-            })?;
+        {
+            // Retain machine entry on transient failure so cleanup() can retry removal later.
+            let vm_id = managed.id.to_string();
+            self.state.lock().await.machines.insert(vm_id, managed);
+            return Err(VirtaxError::Backend(format!(
+                "failed to remove Virtax machine {machine_id} and its disks: {err}"
+            )));
+        }
 
-        tracing::info!(vm_id = %managed.id, "destroyed real Virtax microVM and disks");
+        if let Some(net_id) = managed.owned_network.take()
+            && let Err(err) = self.client.network(&net_id).remove().await
+        {
+            tracing::warn!(vm_id = %managed.id, network_id = %net_id, %err, "failed to remove per-VM network");
+        }
+
+        tracing::info!(vm_id = %managed.id, "destroyed real Virtax microVM, disks, and isolated network");
         Ok(())
     }
 }

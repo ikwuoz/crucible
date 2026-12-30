@@ -93,25 +93,26 @@ Shadowing (mirror 100% of live traffic; user only sees Incumbent; Oracle grades 
 ## 5. 3-Day Execution Milestones (Dec 30 – Jan 2)
 
 ### Milestone 1 (Day 1 — Local on macOS + Antigravity IDE)
-- [ ] Implement `crucible-oracle` (canonical JSON diff, ignore paths, latency gate, `FailureTrace` JSON, thorough unit tests).
-- [ ] Implement `crucible-proxy` (Hyper/Tokio proxy with `ArcSwap` routing state, async shadow mirroring, canary percentage split, live metrics).
-- [ ] Implement `demo-service` (SQLite ledger API with `/transfer`, `/balance`, `/report` slow endpoint, and `/__invariant`).
-- [ ] Implement `MockVirtaxBackend` so the full loop (`fork → patch → shadow fail → rollback → patch fix → shadow pass → canary → promote`) runs end-to-end on macOS with `cargo test`.
+- [x] Implement `crucible-oracle` (canonical JSON diff, ignore paths, latency gate, `FailureTrace` JSON, thorough unit tests).
+- [x] Implement `crucible-proxy` (Hyper/Tokio proxy with `ArcSwap` routing state, async shadow mirroring, canary percentage split, live metrics).
+- [x] Implement `demo-service` (SQLite ledger API with `/transfer`, `/balance`, `/report` slow endpoint, and `/__invariant`).
+- [x] Implement `MockVirtaxBackend` so the full loop (`fork → patch → shadow fail → rollback → patch fix → shadow pass → canary → promote`) runs end-to-end on macOS with `cargo test`.
 
 ### Milestone 2 (Day 2 — Linux KVM Server on boxd + Real Virtax)
-- [ ] Install `virtax` on the granted 16 vCPU × 32 GiB `boxd` Linux machine.
-- [ ] Implement `RealVirtaxBackend` using the official `virtax` Rust SDK / `vx` API:
+- [x] Install `virtax` on the granted 16 vCPU × 32 GiB `boxd` Linux machine.
+- [x] Implement `RealVirtaxBackend` using the official `virtax` Rust SDK / `vx` API:
   - Create incumbent microVM running `demo-service`.
   - Capture Virtax **Point** and CoW-fork candidate microVM (<1s).
   - Attach candidate to eBPF egress-fenced Virtax **Network**.
   - Inject candidate binary & verify health inside fork.
-- [ ] End-to-end live test under `wrk`/`hey` load.
+- [x] End-to-end live test under `oha` load (`proofs/load_test_oha.sh` — 1,921 HTTP 200, 0 errors, 34.4x `/report` p95 speedup).
 
 ### Milestone 3 (Day 3 — Agent Loop + Demo Polish + Submission)
-- [ ] Wire a minimal agent-driver script (`crucible agent-loop`) that sends `FailureTrace` JSON to an LLM/coding agent, receives a fixed patch, and auto-retriggers a new CoW fork.
-- [ ] Build clean terminal dashboard output (or live SSE log) showing fork latency, shadow pass/fail count, p95 speedup, and canary weight transitions.
+- [x] Wire a minimal agent-driver script (`crucible agent-loop`) that sends `FailureTrace` JSON to an LLM/coding agent, receives a fixed patch, and auto-retriggers a new CoW fork.
+- [x] Build clean terminal dashboard output (and live SSE stream `/events`) showing fork latency, shadow pass/fail count, p95 speedup, and canary weight transitions.
 - [ ] Record ≤3-minute demo video showing:
   1. Live load hitting stateful `demo-service` on Virtax.
   2. Buggy agent rewrite → Virtax CoW fork → Shadow diff catches bug on request #4 (0% user errors) → fork killed → `FailureTrace` returned.
   3. Fixed + 3x faster agent rewrite → Virtax CoW fork → 100 shadow passes → Canary `10% → 50% → 100%` → new golden Point promoted.
-- [ ] Polish `README.md`, verify public GitHub repo, submit before Jan 2, 2027.
+- [x] Polish `README.md` and add GitHub Actions CI.
+- [ ] Verify public GitHub repo and submit before Jan 2, 2027.

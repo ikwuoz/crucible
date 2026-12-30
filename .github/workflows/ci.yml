@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (Clippy, Tests, Real-Virtax Feature)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (default workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace (MockVirtaxBackend)
+        run: cargo test --workspace
+
+      - name: Clippy (real-virtax feature)
+        run: cargo clippy -p crucible-virtax -p crucibled --all-targets --features real-virtax -- -D warnings
+
+  macos:
+    name: macOS (Trait-First Portability)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace on macOS
+        run: cargo test --workspace

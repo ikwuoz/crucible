@@ -427,5 +427,58 @@ async fn run_real_e2e(backend: Arc<RealVirtaxBackend>) -> Result<()> {
         .await?;
     ensure!(alice["balance"] == 9400);
 
+    // =========================================================================
+    // PHASE C (Cycle 2 Post-Promotion Isolation Proof):
+    // Fork a new shadow candidate from the PROMOTED incumbent and prove it gets
+    // a distinct per-VM Virtax eBPF network and CANNOT reach the promoted incumbent.
+    // =========================================================================
+    let promoted_net = backend
+        .machine_network_id(&opt_candidate.id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("promoted incumbent missing network id"))?;
+    let promoted_ip = backend
+        .machine_net_ip(&opt_candidate.id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("promoted incumbent missing net ip"))?;
+
+    let cycle2_run = control
+        .propose_candidate(
+            "cand-cycle2-shadow",
+            env_patch([("DEMO_VARIANT".to_string(), "optimized".to_string())]),
+        )
+        .await?;
+    let cycle2_net = backend
+        .machine_network_id(&cycle2_run.candidate.id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("cycle 2 candidate missing network id"))?;
+    ensure!(
+        cycle2_net != promoted_net,
+        "Cycle 2 shadow candidate MUST NOT share Virtax network with promoted incumbent"
+    );
+    let cycle2_probe = backend
+        .exec_in_vm(
+            &cycle2_run.candidate.id,
+            &ExecSpec::Command {
+                program: "/usr/bin/timeout".to_string(),
+                args: vec![
+                    "2".to_string(),
+                    "/bin/bash".to_string(),
+                    "-c".to_string(),
+                    format!("exec 3<>/dev/tcp/{promoted_ip}/9001"),
+                ],
+                env: BTreeMap::new(),
+            },
+        )
+        .await?;
+    println!(
+        "[e2e] Phase C (Cycle 2 post-promotion) eBPF cross-network probe exit_code={} (expected non-zero)",
+        cycle2_probe.exit_code
+    );
+    ensure!(
+        cycle2_probe.exit_code != 0,
+        "Cycle 2 shadow candidate MUST NOT reach promoted incumbent ({promoted_ip}:9001)"
+    );
+    control.rollback_active().await?;
+
     Ok(())
 }
