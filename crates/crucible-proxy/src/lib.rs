@@ -116,13 +116,19 @@ struct ShadowJob {
     headers: HeaderMap,
     body: Bytes,
     candidate_url: String,
+    client: reqwest::Client,
     incumbent_sample: ResponseSample,
 }
 
-struct ProxyInner {
-    routing: ArcSwap<RoutingState>,
-    oracle: Arc<DiffOracle>,
+struct ActiveRouting {
+    state: RoutingState,
     client: reqwest::Client,
+}
+
+struct ProxyInner {
+    routing: ArcSwap<ActiveRouting>,
+    fallback_client: reqwest::Client,
+    oracle: Arc<DiffOracle>,
     config: ProxyConfig,
     metrics: ProxyMetricsInner,
     shadow_tx: mpsc::Sender<ShadowJob>,
@@ -135,21 +141,28 @@ pub struct CrucibleProxy {
 }
 
 impl CrucibleProxy {
+    fn build_http_client() -> Result<reqwest::Client, ProxyError> {
+        Ok(reqwest::Client::builder()
+            .pool_max_idle_per_host(32)
+            .build()?)
+    }
+
     pub fn new(
         initial_routing: RoutingState,
         oracle: DiffOracle,
         config: ProxyConfig,
     ) -> Result<Self, ProxyError> {
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(32)
-            .build()?;
+        let client = Self::build_http_client()?;
         let (shadow_tx, shadow_rx) = mpsc::channel(config.shadow_queue_capacity.max(1));
         let (events_tx, _) = broadcast::channel(config.event_channel_capacity.max(16));
 
         let inner = Arc::new(ProxyInner {
-            routing: ArcSwap::from_pointee(initial_routing),
+            routing: ArcSwap::from_pointee(ActiveRouting {
+                state: initial_routing,
+                client: client.clone(),
+            }),
+            fallback_client: client,
             oracle: Arc::new(oracle),
-            client,
             config: config.clone(),
             metrics: ProxyMetricsInner::default(),
             shadow_tx,
@@ -197,11 +210,19 @@ impl CrucibleProxy {
             mode = ?new_state.mode,
             "swapped proxy routing state"
         );
-        self.inner.routing.store(Arc::new(new_state));
+        // Use a fresh HTTP client pool on every route transition so recycled VM IPs
+        // (e.g., a new Virtax fork reusing a destroyed candidate's cluster IP) never inherit
+        // stale keep-alive TCP sockets from the previous VM.
+        let client =
+            Self::build_http_client().unwrap_or_else(|_| self.inner.fallback_client.clone());
+        self.inner.routing.store(Arc::new(ActiveRouting {
+            state: new_state,
+            client,
+        }));
     }
 
     pub fn routing_state(&self) -> Arc<RoutingState> {
-        self.inner.routing.load_full()
+        Arc::new(self.inner.routing.load_full().state.clone())
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<ProxyEvent> {
@@ -245,7 +266,7 @@ async fn process_shadow_job(inner: &ProxyInner, job: ShadowJob) {
     );
 
     match forward_upstream(
-        &inner.client,
+        &job.client,
         &job.candidate_url,
         &job.method,
         &job.path_and_query,
@@ -330,7 +351,9 @@ async fn proxy_handler(State(inner): State<Arc<ProxyInner>>, req: Request) -> Re
         }
     };
 
-    let routing = inner.routing.load_full();
+    let active = inner.routing.load_full();
+    let routing = &active.state;
+    let client = &active.client;
     match &routing.mode {
         RouteMode::IncumbentOnly => {
             inner
@@ -339,6 +362,7 @@ async fn proxy_handler(State(inner): State<Arc<ProxyInner>>, req: Request) -> Re
                 .fetch_add(1, Ordering::Relaxed);
             serve_from_target(
                 &inner,
+                client,
                 &routing.incumbent_url,
                 &method,
                 &path_and_query,
@@ -357,7 +381,7 @@ async fn proxy_handler(State(inner): State<Arc<ProxyInner>>, req: Request) -> Re
                 .fetch_add(1, Ordering::Relaxed);
 
             match forward_upstream(
-                &inner.client,
+                client,
                 &routing.incumbent_url,
                 &method,
                 &path_and_query,
@@ -375,6 +399,7 @@ async fn proxy_handler(State(inner): State<Arc<ProxyInner>>, req: Request) -> Re
                         headers,
                         body: body_bytes,
                         candidate_url: candidate_url.clone(),
+                        client: client.clone(),
                         incumbent_sample: inc_sample.clone(),
                     };
 
@@ -418,6 +443,7 @@ async fn proxy_handler(State(inner): State<Arc<ProxyInner>>, req: Request) -> Re
                     .fetch_add(1, Ordering::Relaxed);
                 serve_from_target(
                     &inner,
+                    client,
                     candidate_url,
                     &method,
                     &path_and_query,
@@ -439,6 +465,7 @@ async fn proxy_handler(State(inner): State<Arc<ProxyInner>>, req: Request) -> Re
                     .fetch_add(1, Ordering::Relaxed);
                 serve_from_target(
                     &inner,
+                    client,
                     &routing.incumbent_url,
                     &method,
                     &path_and_query,
@@ -457,6 +484,7 @@ async fn proxy_handler(State(inner): State<Arc<ProxyInner>>, req: Request) -> Re
 #[allow(clippy::too_many_arguments)]
 async fn serve_from_target(
     inner: &ProxyInner,
+    client: &reqwest::Client,
     target_url: &str,
     method: &Method,
     path_and_query: &str,
@@ -467,7 +495,7 @@ async fn serve_from_target(
     req_id: &str,
 ) -> Response {
     match forward_upstream(
-        &inner.client,
+        client,
         target_url,
         method,
         path_and_query,

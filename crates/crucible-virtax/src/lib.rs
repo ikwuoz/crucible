@@ -1,4 +1,6 @@
 pub mod mock;
+#[cfg(feature = "real-virtax")]
+pub mod real;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -8,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use mock::MockVirtaxBackend;
+#[cfg(feature = "real-virtax")]
+pub use real::{EndpointMode, RealVirtaxBackend, RealVirtaxConfig};
 
 #[derive(Debug, Error)]
 pub enum VirtaxError {
