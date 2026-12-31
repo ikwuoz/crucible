@@ -6,3 +6,5 @@
 TODO
 __pycache__/
 *.pyc
+video/
+*.mp4

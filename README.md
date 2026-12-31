@@ -15,6 +15,20 @@ See [SPEC.md](./SPEC.md) for the full design specification and milestone plan.
 
 ---
 
+## Demo Video (2m 40s)
+
+<p align="center">
+  <a href="https://youtu.be/9hFQcuOqbm0">
+    <img src="https://img.youtube.com/vi/9hFQcuOqbm0/maxresdefault.jpg" alt="Watch the Crucible on Virtax Demo" width="876" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://youtu.be/9hFQcuOqbm0"><strong>Watch on YouTube (2m 40s) →</strong></a>
+</p>
+
+---
+
 ## System Architecture
 
 <p align="center">

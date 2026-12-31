@@ -110,7 +110,7 @@ Shadowing (mirror 100% of live traffic; user only sees Incumbent; Oracle grades 
 ### Milestone 3 (Day 3 — Agent Loop + Demo Polish + Submission)
 - [x] Wire a minimal agent-driver script (`crucible agent-loop`) that sends `FailureTrace` JSON to an LLM/coding agent, receives a fixed patch, and auto-retriggers a new CoW fork.
 - [x] Build clean terminal dashboard output (and live SSE stream `/events`) showing fork latency, shadow pass/fail count, p95 speedup, and canary weight transitions.
-- [ ] Record ≤3-minute demo video showing:
+- [x] Record ≤3-minute demo video (https://youtu.be/9hFQcuOqbm0) showing:
   1. Live load hitting stateful `demo-service` on Virtax.
   2. Buggy agent rewrite → Virtax CoW fork → Shadow diff catches bug on request #4 (0% user errors) → fork killed → `FailureTrace` returned.
   3. Fixed + 3x faster agent rewrite → Virtax CoW fork → 100 shadow passes → Canary `10% → 50% → 100%` → new golden Point promoted.
