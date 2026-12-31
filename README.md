@@ -18,6 +18,7 @@ See [SPEC.md](./SPEC.md) for the full design specification and milestone plan.
 ## System Architecture
 
 ```mermaid
+%%{init: {'themeVariables': {'fontSize': '12px'}, 'flowchart': {'nodeSpacing': 24, 'rankSpacing': 34, 'padding': 8}}}%%
 flowchart LR
     Clients["Clients"] --> Proxy["L7 Proxy"]
 
@@ -56,6 +57,7 @@ flowchart LR
 ## Promotion State Machine
 
 ```mermaid
+%%{init: {'themeVariables': {'fontSize': '12px'}}}%%
 stateDiagram-v2
     direction LR
     [*] --> Idle
