@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Crucible">
+  <polygon points="64,16 94,33 64,50 34,33" fill="#f59e0b" />
+  <polygon points="64,16 94,33 64,33" fill="#fde047" />
+  <polygon points="64,50 34,33 64,33" fill="#ea580c" />
+  <polygon points="20,41 61,64 61,81 26,61" fill="#f1f5f9" />
+  <polygon points="108,41 67,64 67,81 102,61" fill="#94a3b8" />
+  <polygon points="28,70 61,89 61,112 37,98" fill="#cbd5e1" />
+  <polygon points="100,70 67,89 67,112 91,98" fill="#475569" />
+</svg>

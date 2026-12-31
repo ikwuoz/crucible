@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 186" width="960" height="186" role="img" aria-label="Crucible — CoW-forked JIT service engine on Virtax">
+  <!-- Obsidian Rounded Banner Card -->
+  <rect x="0" y="0" width="960" height="186" rx="10" fill="#0b111a" />
+
+  <!-- Left: C2 Split-Plane Brand Mark (scaled to 80x80 at x=42, y=53) -->
+  <g transform="translate(42, 50) scale(0.66)">
+    <polygon points="64,16 94,33 64,50 34,33" fill="#f59e0b" />
+    <polygon points="64,16 94,33 64,33" fill="#fde047" />
+    <polygon points="64,50 34,33 64,33" fill="#ea580c" />
+    <polygon points="20,41 61,64 61,81 26,61" fill="#f1f5f9" />
+    <polygon points="108,41 67,64 67,81 102,61" fill="#94a3b8" />
+    <polygon points="28,70 61,89 61,112 37,98" fill="#cbd5e1" />
+    <polygon points="100,70 67,89 67,112 91,98" fill="#475569" />
+  </g>
+
+  <!-- Wordmark + Amber Period + Monospace Tagline -->
+  <text x="144" y="102" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" fill="#f8fafc">crucible</text>
+  <circle cx="321" cy="98" r="3.6" fill="#f59e0b" />
+  <text x="146" y="131" font-family="DejaVu Sans Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" fill="#8b9bb4">CoW-forked JIT service engine on Virtax</text>
+
+  <!-- Vertical Divider -->
+  <line x1="654" y1="64" x2="654" y2="126" stroke="#1e293b" stroke-width="1.2" />
+
+  <!-- Right Spec Block (3 crisp monospace key-value rows) -->
+  <text x="676" y="79"  font-family="DejaVu Sans Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#8b9bb4">Runtime</text>
+  <text x="760" y="79"  font-family="DejaVu Sans Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f1f5f9">Virtax KVM + eBPF</text>
+
+  <text x="676" y="101" font-family="DejaVu Sans Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#8b9bb4">Forking</text>
+  <text x="760" y="101" font-family="DejaVu Sans Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f1f5f9">CoW Points (&lt;200ms)</text>
+
+  <text x="676" y="123" font-family="DejaVu Sans Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#8b9bb4">Cutover</text>
+  <text x="760" y="123" font-family="DejaVu Sans Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f59e0b">Zero blast radius</text>
+</svg>

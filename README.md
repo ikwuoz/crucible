@@ -1,6 +1,6 @@
-# Crucible
-
-**CoW-Forked JIT Service Engine built on [Virtax](https://github.com/boxd-sh/virtax).**
+<p align="center">
+  <img src="./docs/banner.svg" alt="Crucible — CoW-forked JIT service engine on Virtax" width="100%" />
+</p>
 
 > *A solid vessel that holds liquid software under live fire before cutover.*
 
