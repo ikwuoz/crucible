@@ -120,8 +120,11 @@ enum Commands {
         #[arg(long)]
         agent_program: Option<String>,
         /// Arguments passed to `--agent-program` (repeatable)
-        #[arg(long = "agent-arg")]
+        #[arg(long = "agent-arg", allow_hyphen_values = true)]
         agent_args: Vec<String>,
+        /// Timeout in seconds for each `--agent-program` invocation (covers LLM + cargo build)
+        #[arg(long, default_value_t = 180)]
+        agent_timeout_secs: u64,
         /// Disable ANSI colors in dashboard output
         #[arg(long)]
         no_color: bool,
@@ -349,6 +352,7 @@ async fn main() -> Result<()> {
             max_attempts,
             agent_program,
             agent_args,
+            agent_timeout_secs,
             no_color,
         } => {
             let selected = resolve_backend_name(backend);
@@ -356,6 +360,7 @@ async fn main() -> Result<()> {
                 Some(program) => AgentMode::ExternalCommand {
                     program,
                     args: agent_args,
+                    timeout: Duration::from_secs(agent_timeout_secs),
                 },
                 None => AgentMode::ScriptedDemo,
             };

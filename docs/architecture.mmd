@@ -1,0 +1,33 @@
+flowchart LR
+    Clients["Clients"] --> Proxy["L7 Proxy"]
+
+    subgraph Virtax["Virtax MicroVMs"]
+        direction TB
+        Incumbent["Incumbent VM"] -->|"CoW"| Point["Virtax Point"]
+        Point -->|"fork"| Candidate["Candidate VM"]
+    end
+
+    Proxy -->|"live"| Incumbent
+    Proxy -.->|"mirror / canary"| Candidate
+
+    Incumbent --> Oracle["Diff Oracle"]
+    Candidate --> Oracle
+
+    Oracle -->|"pass"| Controller["Control Plane"]
+    Oracle -->|"fail"| Agent["Coding Agent"]
+    Agent -->|"propose"| Controller
+    Controller -.->|"cutover"| Proxy
+
+    classDef client fill:#1e293b,stroke:#64748b,color:#f8fafc
+    classDef edge fill:#1d4ed8,stroke:#60a5fa,color:#eff6ff
+    classDef vm fill:#0f766e,stroke:#2dd4bf,color:#f0fdfa
+    classDef point fill:#4338ca,stroke:#818cf8,color:#eef2ff
+    classDef control fill:#334155,stroke:#94a3b8,color:#f8fafc
+    classDef oracle fill:#b45309,stroke:#fbbf24,color:#fffbeb
+
+    class Clients client
+    class Proxy edge
+    class Incumbent,Candidate vm
+    class Point point
+    class Controller,Agent control
+    class Oracle oracle

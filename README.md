@@ -17,47 +17,14 @@ See [SPEC.md](./SPEC.md) for the full design specification and milestone plan.
 
 ## System Architecture
 
-```mermaid
-%%{init: {'themeVariables': {'fontSize': '12px'}, 'flowchart': {'nodeSpacing': 24, 'rankSpacing': 34, 'padding': 8}}}%%
-flowchart LR
-    Clients["Clients"] --> Proxy["L7 Proxy"]
-
-    subgraph Virtax["Virtax MicroVMs"]
-        direction TB
-        Incumbent["Incumbent VM"] -->|"CoW"| Point["Virtax Point"]
-        Point -->|"fork"| Candidate["Candidate VM"]
-    end
-
-    Proxy -->|"live"| Incumbent
-    Proxy -.->|"mirror / canary"| Candidate
-
-    Incumbent --> Oracle["Diff Oracle"]
-    Candidate --> Oracle
-
-    Oracle -->|"pass"| Controller["Control Plane"]
-    Oracle -->|"fail"| Agent["Coding Agent"]
-    Agent -->|"propose"| Controller
-    Controller -.->|"cutover"| Proxy
-
-    classDef client fill:#1e293b,stroke:#64748b,color:#f8fafc
-    classDef edge fill:#1d4ed8,stroke:#60a5fa,color:#eff6ff
-    classDef vm fill:#0f766e,stroke:#2dd4bf,color:#f0fdfa
-    classDef point fill:#4338ca,stroke:#818cf8,color:#eef2ff
-    classDef control fill:#334155,stroke:#94a3b8,color:#f8fafc
-    classDef oracle fill:#b45309,stroke:#fbbf24,color:#fffbeb
-
-    class Clients client
-    class Proxy edge
-    class Incumbent,Candidate vm
-    class Point point
-    class Controller,Agent control
-    class Oracle oracle
-```
+<p align="center">
+  <img src="./docs/architecture.svg" alt="Crucible System Architecture" width="876" />
+</p>
 
 ## Promotion State Machine
 
 ```mermaid
-%%{init: {'themeVariables': {'fontSize': '12px'}}}%%
+%%{init: {'themeVariables': {'fontSize': '11px'}, 'state': {'padding': 6, 'nodeSpacing': 22, 'rankSpacing': 26}}}%%
 stateDiagram-v2
     direction LR
     [*] --> Idle
@@ -119,6 +86,7 @@ Shadow-testing a stateful service requires keeping incumbent and candidate state
 | `crates/crucible-proxy` | Tokio + Hyper L7 proxy with `ArcSwap` lock-free routing, snapshot barrier, catch-up journal, and drained cutover. |
 | `crates/crucibled` | Control plane daemon, HTTP Control API + SSE stream, live terminal dashboard, and `crucible` CLI. |
 | `crates/demo-service` | Stateful SQLite ledger API with slow baseline, buggy, and optimized variants for live demos and load tests. |
+| `scripts/` | Real LLM coding agent (`llm_agent.py`) supporting Gemini Interactions API, Claude CLI, and OpenAI for live Rust rewrites and compiles. |
 | `proofs/` | Automated Virtax + `oha` load proof (`load_test_oha.sh`) and interactive live TUI demo launcher (`demo_tui_oha.sh`). |
 
 ---
@@ -132,11 +100,36 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-### Run the Self-Healing Agent Loop (Mock Backend)
+### Run the Self-Healing Agent Loop
+
+**Scripted local demo (Mock backend):**
 
 ```bash
 cargo build --bin demo-service --bin crucible
-./target/debug/crucible agent-loop --backend mock --binary ./target/debug/demo-service
+./target/debug/crucible agent-loop --backend mock --binary "$PWD/target/debug/demo-service"
+```
+
+**Real LLM code rewrite & compile (Gemini Interactions API, Claude CLI, or OpenAI):**
+
+`scripts/llm_agent.py` patches an isolated copy of `crates/demo-service/src/lib.rs`, compiles a fresh binary with `cargo build`, and feeds Crucible's `FailureTrace` back to the LLM on rollback (`--demo-bug-first` injects a subtle `/transfer` bug on Attempt 1 to demonstrate self-healing):
+
+```bash
+export GEMINI_API_KEY="your-key"  # uses Gemini Interactions API (or sign in to `claude` / set OPENAI_API_KEY)
+
+# Mock backend
+./target/debug/crucible agent-loop \
+  --backend mock \
+  --binary "$PWD/target/debug/demo-service" \
+  --agent-program "$PWD/scripts/llm_agent.py" \
+  --agent-arg --demo-bug-first
+
+# Real Virtax KVM microVMs
+cargo build --features real-virtax --bin crucible --bin demo-service
+./target/debug/crucible agent-loop \
+  --backend virtax \
+  --binary "$PWD/target/debug/demo-service" \
+  --agent-program "$PWD/scripts/llm_agent.py" \
+  --agent-arg --demo-bug-first
 ```
 
 ### Live Virtax End-to-End Test (Linux KVM)

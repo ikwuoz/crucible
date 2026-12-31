@@ -40,7 +40,11 @@ pub enum AgentMode {
     ScriptedDemo,
     /// Invokes an external program with `{ "attempt", "previous_failure" }` on stdin and parses
     /// an `AgentProposal` JSON object from stdout.
-    ExternalCommand { program: String, args: Vec<String> },
+    ExternalCommand {
+        program: String,
+        args: Vec<String>,
+        timeout: Duration,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +117,11 @@ async fn next_proposal(
                 })
             }
         }
-        AgentMode::ExternalCommand { program, args } => {
+        AgentMode::ExternalCommand {
+            program,
+            args,
+            timeout,
+        } => {
             let input_json = serde_json::to_vec(&ExternalAgentInput {
                 attempt,
                 previous_failure,
@@ -132,9 +140,10 @@ async fn next_proposal(
                 drop(stdin);
             }
 
-            let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+            let timeout_secs = timeout.as_secs();
+            let output = tokio::time::timeout(*timeout, child.wait_with_output())
                 .await
-                .context("external agent timed out after 60s")??;
+                .with_context(|| format!("external agent timed out after {timeout_secs}s"))??;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
