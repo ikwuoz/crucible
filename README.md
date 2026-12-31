@@ -173,3 +173,9 @@ Or launch the interactive live-updating `oha` latency TUI chart for screen recor
   --env DEMO_REPORT_DELAY_MS=0 \
   --wait
 ```
+
+---
+
+## Hackathon Scope
+
+All five Rust workspace crates (`crucible-virtax`, `crucible-oracle`, `crucible-proxy`, `crucibled`, `demo-service`), `RealVirtaxBackend`, the LLM rewrite/compile agent (`scripts/llm_agent.py`), live `oha` load proofs (`proofs/`), and GitHub Actions CI were built from scratch during the **Virtax Holiday Hackathon** timeline.
